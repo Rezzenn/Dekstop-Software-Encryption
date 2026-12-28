@@ -1,0 +1,16 @@
+# Output kompilasi Rust
+target/
+
+# Output kompilasi C# / .NET / WPF
+bin/
+obj/
+.vs/
+*.user
+*.suo
+
+# File brankas dan file sementara
+*.vault
+*.vaulttmp
+
+# Konfigurasi editor lokal
+.vscode/
