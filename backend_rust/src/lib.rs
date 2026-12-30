@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use zeroize::Zeroizing;
 
-use crate::error::VaultError;
+use crate::error::{VaultError, STATUS_INTERNAL_PANIC, STATUS_OK};
 
-static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
+const MAX_PASSWORD_LEN: usize = 64 * 1024;
 
-const STATUS_OK: i32 = 0;
-const STATUS_ERR: i32 = 1;
-const STATUS_CANCELLED: i32 = 2;
+pub struct VaultSession {
+    cancelled: AtomicBool,
+}
 
 fn clear_error(error_out: *mut *mut c_char) {
     if !error_out.is_null() {
@@ -36,6 +36,15 @@ fn write_error(error_out: *mut *mut c_char, message: &str) {
             *error_out = c_msg.into_raw();
         }
     }
+}
+
+fn read_session<'a>(ptr: *const VaultSession) -> Result<&'a AtomicBool, VaultError> {
+    if ptr.is_null() {
+        return Err(VaultError::InvalidInput(
+            "Sesi operasi tidak valid".to_string(),
+        ));
+    }
+    Ok(unsafe { &(*ptr).cancelled })
 }
 
 fn read_path(ptr: *const c_char, label: &str) -> Result<PathBuf, VaultError> {
@@ -58,6 +67,11 @@ fn read_password(ptr: *const u8, len: usize) -> Result<Zeroizing<Vec<u8>>, Vault
             "Kata sandi tidak boleh kosong".to_string(),
         ));
     }
+    if len > MAX_PASSWORD_LEN {
+        return Err(VaultError::InvalidInput(
+            "Kata sandi melebihi batas panjang maksimum (64 KB)".to_string(),
+        ));
+    }
     let bytes = unsafe { slice::from_raw_parts(ptr, len) };
     Ok(Zeroizing::new(bytes.to_vec()))
 }
@@ -67,33 +81,51 @@ where
     F: FnOnce() -> Result<(), VaultError>,
 {
     clear_error(error_out);
-    CANCEL_FLAG.store(false, Ordering::Release);
 
-    let outcome = catch_unwind(AssertUnwindSafe(action));
-    match outcome {
+    match catch_unwind(AssertUnwindSafe(action)) {
         Ok(Ok(())) => STATUS_OK,
-        Ok(Err(VaultError::Cancelled)) => {
-            write_error(error_out, &VaultError::Cancelled.to_string());
-            STATUS_CANCELLED
-        }
         Ok(Err(err)) => {
             write_error(error_out, &err.to_string());
-            STATUS_ERR
+            err.status_code()
         }
         Err(_) => {
             write_error(error_out, "Terjadi kesalahan internal di backend Rust");
-            STATUS_ERR
+            STATUS_INTERNAL_PANIC
         }
     }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn vault_cancel() {
-    CANCEL_FLAG.store(true, Ordering::Release);
+pub extern "C" fn vault_session_create() -> *mut VaultSession {
+    let result = catch_unwind(|| {
+        Box::into_raw(Box::new(VaultSession {
+            cancelled: AtomicBool::new(false),
+        }))
+    });
+    result.unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vault_session_cancel(session: *const VaultSession) {
+    if !session.is_null() {
+        unsafe {
+            (*session).cancelled.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vault_session_free(session: *mut VaultSession) {
+    if !session.is_null() {
+        unsafe {
+            drop(Box::from_raw(session));
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn vault_encrypt_file(
+    session: *const VaultSession,
     input_path: *const c_char,
     output_path: *const c_char,
     password: *const u8,
@@ -102,11 +134,12 @@ pub extern "C" fn vault_encrypt_file(
     error_out: *mut *mut c_char,
 ) -> i32 {
     execute_ffi(error_out, || {
+        let cancel_flag = read_session(session)?;
         let input = read_path(input_path, "Path file sumber")?;
         let output = read_path(output_path, "Path file tujuan")?;
         let pwd = read_password(password, password_len)?;
 
-        crypto::encrypt_file(&input, &output, pwd.as_slice(), &CANCEL_FLAG, |pct| {
+        crypto::encrypt_file(&input, &output, pwd.as_slice(), cancel_flag, |pct| {
             if let Some(cb) = progress_cb {
                 cb(pct);
             }
@@ -116,6 +149,7 @@ pub extern "C" fn vault_encrypt_file(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn vault_decrypt_file(
+    session: *const VaultSession,
     input_path: *const c_char,
     output_path: *const c_char,
     password: *const u8,
@@ -124,11 +158,12 @@ pub extern "C" fn vault_decrypt_file(
     error_out: *mut *mut c_char,
 ) -> i32 {
     execute_ffi(error_out, || {
+        let cancel_flag = read_session(session)?;
         let input = read_path(input_path, "Path file brankas")?;
         let output = read_path(output_path, "Path file hasil")?;
         let pwd = read_password(password, password_len)?;
 
-        crypto::decrypt_file(&input, &output, pwd.as_slice(), &CANCEL_FLAG, |pct| {
+        crypto::decrypt_file(&input, &output, pwd.as_slice(), cancel_flag, |pct| {
             if let Some(cb) = progress_cb {
                 cb(pct);
             }

@@ -1,17 +1,49 @@
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::error::VaultError;
-use crate::format::{read_full, VaultHeader, BASE_NONCE_LEN, CHUNK_SIZE, SALT_LEN, TAG_LEN};
+use crate::format::{
+    parse_chunk_header, read_full, validate_min_file_size, VaultHeader, BASE_NONCE_LEN,
+    CHUNK_HEADER_LEN, CHUNK_SIZE, HEADER_LEN, MAX_CHUNK_FRAME_LEN, SALT_LEN,
+};
+
+const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(50);
+
+struct TempFileGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempFileGuard {
+    fn create_file(path: PathBuf) -> Result<(Self, File), VaultError> {
+        let file = File::create(&path)?;
+        Ok((Self { path, active: true }, file))
+    }
+
+    fn commit(mut self, final_path: &Path) -> Result<(), VaultError> {
+        fs::rename(&self.path, final_path)?;
+        self.active = false;
+        Ok(())
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
 
 fn derive_key(password: &[u8], salt: &[u8; SALT_LEN]) -> Result<Zeroizing<[u8; 32]>, VaultError> {
     let params = Params::new(65536, 3, 1, Some(32))
@@ -58,6 +90,7 @@ fn report_progress(
     processed: u64,
     total_size: u64,
     last_pct: &mut Option<u8>,
+    last_emit: &mut Option<Instant>,
     on_progress: &mut impl FnMut(u8),
 ) {
     let pct = if total_size == 0 {
@@ -65,8 +98,21 @@ fn report_progress(
     } else {
         (processed.saturating_mul(100) / total_size).min(100) as u8
     };
-    if *last_pct != Some(pct) {
+
+    if *last_pct == Some(pct) {
+        return;
+    }
+
+    let now = Instant::now();
+    let is_edge = pct == 0 || pct == 100;
+    let enough_time_passed = match *last_emit {
+        Some(prev) => now.duration_since(prev) >= PROGRESS_MIN_INTERVAL,
+        None => true,
+    };
+
+    if is_edge || enough_time_passed {
         *last_pct = Some(pct);
+        *last_emit = Some(now);
         on_progress(pct);
     }
 }
@@ -89,34 +135,24 @@ where
     validate_paths(input_path, output_path)?;
 
     let temp_path = temp_path_for(output_path);
-    let result = encrypt_inner(input_path, &temp_path, password, cancel, &mut on_progress);
-
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
-        return result;
-    }
-
-    if let Err(err) = fs::rename(&temp_path, output_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(VaultError::Io(err));
-    }
+    let temp_guard = encrypt_inner(input_path, temp_path, password, cancel, &mut on_progress)?;
+    temp_guard.commit(output_path)?;
     Ok(())
 }
 
 fn encrypt_inner(
     input_path: &Path,
-    temp_path: &Path,
+    temp_path: PathBuf,
     password: &[u8],
     cancel: &AtomicBool,
     on_progress: &mut impl FnMut(u8),
-) -> Result<(), VaultError> {
+) -> Result<TempFileGuard, VaultError> {
     if cancel.load(Ordering::Acquire) {
         return Err(VaultError::Cancelled);
     }
 
-    let input_file = File::open(input_path)?;
+    let mut input_file = File::open(input_path)?;
     let total_size = input_file.metadata()?.len();
-    let mut reader = BufReader::new(input_file);
 
     let mut salt = [0u8; SALT_LEN];
     let mut base_nonce = [0u8; BASE_NONCE_LEN];
@@ -127,26 +163,33 @@ fn encrypt_inner(
     let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref())
         .map_err(|_| VaultError::CryptoError("Panjang kunci tidak sesuai".to_string()))?;
 
-    let output_file = File::create(temp_path)?;
-    let mut writer = BufWriter::new(output_file);
+    if cancel.load(Ordering::Acquire) {
+        return Err(VaultError::Cancelled);
+    }
+
+    // Dibuat setelah validasi dan derivasi kunci agar tidak meninggalkan file 0 byte jika dibatalkan lebih awal.
+    let (temp_guard, mut output_file) = TempFileGuard::create_file(temp_path)?;
 
     let header = VaultHeader { salt, base_nonce };
-    header.write_to(&mut writer)?;
+    header.write_to(&mut output_file)?;
 
+    // Membaca langsung ke Zeroizing buffer tanpa BufReader agar tidak ada sisa plaintext di memori internal std.
     let mut current = Zeroizing::new(vec![0u8; CHUNK_SIZE]);
     let mut next = Zeroizing::new(vec![0u8; CHUNK_SIZE]);
+    let mut frame_buf = Vec::with_capacity(CHUNK_HEADER_LEN + MAX_CHUNK_FRAME_LEN);
 
-    let mut curr_len = read_full(&mut reader, current.as_mut_slice())?;
+    let mut curr_len = read_full(&mut input_file, current.as_mut_slice())?;
     let mut chunk_index: u64 = 0;
     let mut processed: u64 = 0;
     let mut last_pct: Option<u8> = None;
+    let mut last_emit: Option<Instant> = None;
 
     loop {
         if cancel.load(Ordering::Acquire) {
             return Err(VaultError::Cancelled);
         }
 
-        let next_len = read_full(&mut reader, next.as_mut_slice())?;
+        let next_len = read_full(&mut input_file, next.as_mut_slice())?;
         let is_last = next_len == 0;
 
         let nonce_bytes = header.build_nonce(chunk_index);
@@ -166,12 +209,14 @@ fn encrypt_inner(
         let cipher_len = u32::try_from(ciphertext.len())
             .map_err(|_| VaultError::CryptoError("Ukuran potongan melebihi batas".to_string()))?;
 
-        writer.write_all(&[if is_last { 1 } else { 0 }])?;
-        writer.write_all(&cipher_len.to_le_bytes())?;
-        writer.write_all(&ciphertext)?;
+        frame_buf.clear();
+        frame_buf.push(if is_last { 1 } else { 0 });
+        frame_buf.extend_from_slice(&cipher_len.to_le_bytes());
+        frame_buf.extend_from_slice(&ciphertext);
+        output_file.write_all(&frame_buf)?;
 
         processed = processed.saturating_add(curr_len as u64);
-        report_progress(processed, total_size, &mut last_pct, on_progress);
+        report_progress(processed, total_size, &mut last_pct, &mut last_emit, on_progress);
 
         if is_last {
             break;
@@ -185,8 +230,10 @@ fn encrypt_inner(
         curr_len = next_len;
     }
 
-    writer.flush()?;
-    Ok(())
+    output_file.flush()?;
+    output_file.sync_all()?;
+    drop(output_file);
+    Ok(temp_guard)
 }
 
 pub fn decrypt_file<F>(
@@ -207,78 +254,59 @@ where
     validate_paths(input_path, output_path)?;
 
     let temp_path = temp_path_for(output_path);
-    let result = decrypt_inner(input_path, &temp_path, password, cancel, &mut on_progress);
-
-    if result.is_err() {
-        let _ = fs::remove_file(&temp_path);
-        return result;
-    }
-
-    if let Err(err) = fs::rename(&temp_path, output_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(VaultError::Io(err));
-    }
+    let temp_guard = decrypt_inner(input_path, temp_path, password, cancel, &mut on_progress)?;
+    temp_guard.commit(output_path)?;
     Ok(())
 }
 
 fn decrypt_inner(
     input_path: &Path,
-    temp_path: &Path,
+    temp_path: PathBuf,
     password: &[u8],
     cancel: &AtomicBool,
     on_progress: &mut impl FnMut(u8),
-) -> Result<(), VaultError> {
+) -> Result<TempFileGuard, VaultError> {
     if cancel.load(Ordering::Acquire) {
         return Err(VaultError::Cancelled);
     }
 
     let input_file = File::open(input_path)?;
     let total_size = input_file.metadata()?.len();
-    let mut reader = BufReader::new(input_file);
+    // BufReader di sisi dekripsi aman dipakai karena hanya membaca ciphertext.
+    let mut reader = BufReader::with_capacity(MAX_CHUNK_FRAME_LEN, input_file);
 
     let header = VaultHeader::read_from(&mut reader)?;
+    validate_min_file_size(total_size)?;
+
     let key = derive_key(password, &header.salt)?;
     let cipher = XChaCha20Poly1305::new_from_slice(key.as_ref())
         .map_err(|_| VaultError::CryptoError("Panjang kunci tidak sesuai".to_string()))?;
 
-    let output_file = File::create(temp_path)?;
-    let mut writer = BufWriter::new(output_file);
+    if cancel.load(Ordering::Acquire) {
+        return Err(VaultError::Cancelled);
+    }
 
-    let mut cipher_buf = vec![0u8; CHUNK_SIZE + TAG_LEN];
+    let (temp_guard, mut output_file) = TempFileGuard::create_file(temp_path)?;
+
+    let mut chunk_header = [0u8; CHUNK_HEADER_LEN];
+    let mut cipher_buf = vec![0u8; MAX_CHUNK_FRAME_LEN];
     let mut chunk_index: u64 = 0;
-    let mut bytes_read: u64 = (4 + 1 + SALT_LEN + BASE_NONCE_LEN) as u64;
+    let mut bytes_read: u64 = HEADER_LEN as u64;
     let mut last_pct: Option<u8> = None;
+    let mut last_emit: Option<Instant> = None;
 
     loop {
         if cancel.load(Ordering::Acquire) {
             return Err(VaultError::Cancelled);
         }
 
-        let mut flag = [0u8; 1];
-        if read_full(&mut reader, &mut flag)? != 1 {
+        if read_full(&mut reader, &mut chunk_header)? != CHUNK_HEADER_LEN {
             return Err(VaultError::InvalidFormat(
-                "Potongan data tidak lengkap (penanda hilang)".to_string(),
+                "Potongan data tidak lengkap (header potongan terpotong)".to_string(),
             ));
         }
-        if flag[0] > 1 {
-            return Err(VaultError::InvalidFormat(
-                "Nilai penanda potongan tidak valid".to_string(),
-            ));
-        }
-        let is_last = flag[0] == 1;
 
-        let mut len_bytes = [0u8; 4];
-        if read_full(&mut reader, &mut len_bytes)? != 4 {
-            return Err(VaultError::InvalidFormat(
-                "Potongan data tidak lengkap (panjang tidak terbaca)".to_string(),
-            ));
-        }
-        let cipher_len = u32::from_le_bytes(len_bytes) as usize;
-        if cipher_len < TAG_LEN || cipher_len > CHUNK_SIZE + TAG_LEN {
-            return Err(VaultError::InvalidFormat(
-                "Ukuran potongan berada di luar batas wajar".to_string(),
-            ));
-        }
+        let (is_last, cipher_len) = parse_chunk_header(&chunk_header)?;
 
         if read_full(&mut reader, &mut cipher_buf[..cipher_len])? != cipher_len {
             return Err(VaultError::InvalidFormat(
@@ -290,21 +318,24 @@ fn decrypt_inner(
         let nonce = XNonce::from_slice(&nonce_bytes);
         let aad = header.build_aad(chunk_index, is_last);
 
-        let mut plaintext = cipher
-            .decrypt(
-                nonce,
-                Payload {
-                    msg: &cipher_buf[..cipher_len],
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| VaultError::WrongPasswordOrCorrupted)?;
+        // Dibungkus Zeroizing agar isi plaintext tetap ditimpa nol walau write_all gagal.
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(
+                    nonce,
+                    Payload {
+                        msg: &cipher_buf[..cipher_len],
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| VaultError::WrongPasswordOrCorrupted)?,
+        );
 
-        writer.write_all(&plaintext)?;
-        plaintext.zeroize();
+        // Menulis langsung tanpa BufWriter agar tidak meninggalkan sisa plaintext di buffer internal std.
+        output_file.write_all(plaintext.as_slice())?;
 
-        bytes_read = bytes_read.saturating_add(5 + cipher_len as u64);
-        report_progress(bytes_read, total_size, &mut last_pct, on_progress);
+        bytes_read = bytes_read.saturating_add(CHUNK_HEADER_LEN as u64 + cipher_len as u64);
+        report_progress(bytes_read, total_size, &mut last_pct, &mut last_emit, on_progress);
 
         if is_last {
             break;
@@ -322,6 +353,8 @@ fn decrypt_inner(
         ));
     }
 
-    writer.flush()?;
-    Ok(())
+    output_file.flush()?;
+    output_file.sync_all()?;
+    drop(output_file);
+    Ok(temp_guard)
 }
