@@ -14,3 +14,12 @@ obj/
 
 # Konfigurasi editor lokal
 .vscode/
+
+# Artefak rilis lokal dan checksum
+dist/
+SHA256SUMS.txt
+
+# Cache dan lingkungan virtual Python
+__pycache__/
+*.pyc
+.venv/
