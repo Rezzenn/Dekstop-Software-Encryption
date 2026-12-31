@@ -1,6 +1,9 @@
 mod crypto;
 mod error;
 mod format;
+mod io_utils;
+mod memory;
+mod verify;
 
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -8,9 +11,8 @@ use std::path::PathBuf;
 use std::slice;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use zeroize::Zeroizing;
-
 use crate::error::{VaultError, STATUS_INTERNAL_PANIC, STATUS_OK};
+use crate::memory::LockedBytes;
 
 const MAX_PASSWORD_LEN: usize = 64 * 1024;
 
@@ -61,7 +63,7 @@ fn read_path(ptr: *const c_char, label: &str) -> Result<PathBuf, VaultError> {
     Ok(PathBuf::from(text))
 }
 
-fn read_password(ptr: *const u8, len: usize) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+fn read_password(ptr: *const u8, len: usize) -> Result<LockedBytes, VaultError> {
     if ptr.is_null() || len == 0 {
         return Err(VaultError::InvalidInput(
             "Kata sandi tidak boleh kosong".to_string(),
@@ -73,7 +75,7 @@ fn read_password(ptr: *const u8, len: usize) -> Result<Zeroizing<Vec<u8>>, Vault
         ));
     }
     let bytes = unsafe { slice::from_raw_parts(ptr, len) };
-    Ok(Zeroizing::new(bytes.to_vec()))
+    LockedBytes::from_slice(bytes)
 }
 
 fn execute_ffi<F>(error_out: *mut *mut c_char, action: F) -> i32
@@ -164,6 +166,28 @@ pub extern "C" fn vault_decrypt_file(
         let pwd = read_password(password, password_len)?;
 
         crypto::decrypt_file(&input, &output, pwd.as_slice(), cancel_flag, |pct| {
+            if let Some(cb) = progress_cb {
+                cb(pct);
+            }
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vault_verify_file(
+    session: *const VaultSession,
+    input_path: *const c_char,
+    password: *const u8,
+    password_len: usize,
+    progress_cb: Option<extern "C" fn(u8)>,
+    error_out: *mut *mut c_char,
+) -> i32 {
+    execute_ffi(error_out, || {
+        let cancel_flag = read_session(session)?;
+        let input = read_path(input_path, "Path file brankas")?;
+        let pwd = read_password(password, password_len)?;
+
+        verify::verify_file(&input, pwd.as_slice(), cancel_flag, |pct| {
             if let Some(cb) = progress_cb {
                 cb(pct);
             }

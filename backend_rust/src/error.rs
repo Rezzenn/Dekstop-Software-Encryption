@@ -18,6 +18,7 @@ pub const STATUS_INTERNAL_PANIC: i32 = 99;
 pub enum VaultError {
     InvalidInput(String),
     Io(std::io::Error),
+    DiskFull { required: u64, available: u64 },
     InvalidFormat(String),
     UnsupportedVersion(u8),
     CryptoError(String),
@@ -35,6 +36,7 @@ impl VaultError {
                 _ if is_disk_full_error(err) => STATUS_DISK_FULL,
                 _ => STATUS_IO_ERROR,
             },
+            VaultError::DiskFull { .. } => STATUS_DISK_FULL,
             VaultError::InvalidFormat(_) => STATUS_INVALID_FORMAT,
             VaultError::UnsupportedVersion(_) => STATUS_UNSUPPORTED_VERSION,
             VaultError::CryptoError(_) => STATUS_CRYPTO_ERROR,
@@ -47,13 +49,23 @@ impl VaultError {
 fn is_disk_full_error(err: &std::io::Error) -> bool {
     #[cfg(windows)]
     {
-        // ERROR_HANDLE_DISK_FULL (39) dan ERROR_DISK_FULL (112)
         matches!(err.raw_os_error(), Some(39) | Some(112))
     }
     #[cfg(not(windows))]
     {
-        // ENOSPC (28)
         matches!(err.raw_os_error(), Some(28))
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1024 * 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
     }
 }
 
@@ -62,6 +74,15 @@ impl fmt::Display for VaultError {
         match self {
             VaultError::InvalidInput(msg) => write!(f, "Input tidak valid: {msg}"),
             VaultError::Io(err) => write!(f, "Kesalahan file: {err}"),
+            VaultError::DiskFull {
+                required,
+                available,
+            } => write!(
+                f,
+                "Ruang disk tidak cukup (dibutuhkan sekitar {}, tersedia {})",
+                format_bytes(*required),
+                format_bytes(*available)
+            ),
             VaultError::InvalidFormat(msg) => write!(f, "Format brankas tidak valid: {msg}"),
             VaultError::UnsupportedVersion(v) => {
                 write!(f, "Versi format brankas ({v}) tidak didukung")
