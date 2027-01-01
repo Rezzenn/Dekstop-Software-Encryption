@@ -1,8 +1,12 @@
 mod crypto;
 mod error;
 mod format;
+mod inspect;
 mod io_utils;
+mod kdf;
 mod memory;
+mod metadata;
+mod rekey;
 mod verify;
 
 use std::ffi::{c_char, CStr, CString};
@@ -192,6 +196,57 @@ pub extern "C" fn vault_verify_file(
                 cb(pct);
             }
         })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vault_inspect_file(
+    input_path: *const c_char,
+    info_json_out: *mut *mut c_char,
+    error_out: *mut *mut c_char,
+) -> i32 {
+    clear_error(info_json_out);
+    execute_ffi(error_out, || {
+        let input = read_path(input_path, "Path file brankas")?;
+        let info = inspect::inspect_file(&input)?;
+        let json = inspect::to_json(&info);
+        write_error(info_json_out, &json);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vault_rekey_file(
+    session: *const VaultSession,
+    input_path: *const c_char,
+    output_path: *const c_char,
+    old_password: *const u8,
+    old_password_len: usize,
+    new_password: *const u8,
+    new_password_len: usize,
+    progress_cb: Option<extern "C" fn(u8)>,
+    error_out: *mut *mut c_char,
+) -> i32 {
+    execute_ffi(error_out, || {
+        let cancel_flag = read_session(session)?;
+        let input = read_path(input_path, "Path file brankas")?;
+        let output = read_path(output_path, "Path file tujuan")?;
+        let old_pwd = read_password(old_password, old_password_len)?;
+        let new_pwd = read_password(new_password, new_password_len)?;
+
+        rekey::rekey_file(
+            &input,
+            &output,
+            old_pwd.as_slice(),
+            new_pwd.as_slice(),
+            kdf::KdfParams::default_v2(),
+            cancel_flag,
+            |pct| {
+                if let Some(cb) = progress_cb {
+                    cb(pct);
+                }
+            },
+        )
     })
 }
 

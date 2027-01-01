@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
 use rand::rngs::OsRng;
@@ -19,20 +18,13 @@ use crate::format::{
 use crate::io_utils::{
     ensure_disk_space, estimate_encrypted_size, temp_path_for, validate_paths, TempFileGuard,
 };
+use crate::kdf;
 use crate::memory::LockedBytes;
 
 const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(crate) fn derive_key(password: &[u8], salt: &[u8; SALT_LEN]) -> Result<LockedBytes, VaultError> {
-    let params = Params::new(65536, 3, 1, Some(32))
-        .map_err(|e| VaultError::CryptoError(e.to_string()))?;
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-
-    let mut key = LockedBytes::zeroed(32)?;
-    argon2
-        .hash_password_into(password, salt, key.as_mut_slice())
-        .map_err(|e| VaultError::CryptoError(e.to_string()))?;
-    Ok(key)
+    kdf::derive_key(password, salt)
 }
 
 pub(crate) fn report_progress(
