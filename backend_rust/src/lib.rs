@@ -6,23 +6,25 @@ mod io_utils;
 mod kdf;
 mod memory;
 mod metadata;
+mod platform_win;
 mod rekey;
+mod session;
+mod v2;
 mod verify;
 
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::slice;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use crate::error::{VaultError, STATUS_INTERNAL_PANIC, STATUS_OK};
+use crate::format::{read_full, FORMAT_VERSION, FORMAT_VERSION_V2, MAGIC};
 use crate::memory::LockedBytes;
+pub use crate::session::VaultSession;
 
 const MAX_PASSWORD_LEN: usize = 64 * 1024;
-
-pub struct VaultSession {
-    cancelled: AtomicBool,
-}
+const ABI_VERSION: u32 = 2;
 
 fn clear_error(error_out: *mut *mut c_char) {
     if !error_out.is_null() {
@@ -44,13 +46,13 @@ fn write_error(error_out: *mut *mut c_char, message: &str) {
     }
 }
 
-fn read_session<'a>(ptr: *const VaultSession) -> Result<&'a AtomicBool, VaultError> {
+fn read_session<'a>(ptr: *const VaultSession) -> Result<&'a VaultSession, VaultError> {
     if ptr.is_null() {
         return Err(VaultError::InvalidInput(
             "Sesi operasi tidak valid".to_string(),
         ));
     }
-    Ok(unsafe { &(*ptr).cancelled })
+    Ok(unsafe { &*ptr })
 }
 
 fn read_path(ptr: *const c_char, label: &str) -> Result<PathBuf, VaultError> {
@@ -82,6 +84,22 @@ fn read_password(ptr: *const u8, len: usize) -> Result<LockedBytes, VaultError> 
     LockedBytes::from_slice(bytes)
 }
 
+fn peek_vault_version(input_path: &Path) -> Result<u8, VaultError> {
+    let mut file = platform_win::open_read_shared(input_path)?;
+    let mut prefix = [0u8; 5];
+    if read_full(&mut file, &mut prefix)? != prefix.len() {
+        return Err(VaultError::InvalidFormat(
+            "Header file terlalu pendek atau kosong".to_string(),
+        ));
+    }
+    if &prefix[0..4] != MAGIC {
+        return Err(VaultError::InvalidFormat(
+            "File ini bukan file brankas .vault yang dikenali".to_string(),
+        ));
+    }
+    Ok(prefix[4])
+}
+
 fn execute_ffi<F>(error_out: *mut *mut c_char, action: F) -> i32
 where
     F: FnOnce() -> Result<(), VaultError>,
@@ -102,12 +120,13 @@ where
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn vault_abi_version() -> u32 {
+    ABI_VERSION
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn vault_session_create() -> *mut VaultSession {
-    let result = catch_unwind(|| {
-        Box::into_raw(Box::new(VaultSession {
-            cancelled: AtomicBool::new(false),
-        }))
-    });
+    let result = catch_unwind(|| Box::into_raw(Box::new(VaultSession::new())));
     result.unwrap_or(std::ptr::null_mut())
 }
 
@@ -115,7 +134,7 @@ pub extern "C" fn vault_session_create() -> *mut VaultSession {
 pub extern "C" fn vault_session_cancel(session: *const VaultSession) {
     if !session.is_null() {
         unsafe {
-            (*session).cancelled.store(true, Ordering::Release);
+            (*session).cancel();
         }
     }
 }
@@ -140,7 +159,9 @@ pub extern "C" fn vault_encrypt_file(
     error_out: *mut *mut c_char,
 ) -> i32 {
     execute_ffi(error_out, || {
-        let cancel_flag = read_session(session)?;
+        let session_ref = read_session(session)?;
+        let _op_guard = session_ref.try_acquire()?;
+        let cancel_flag = session_ref.cancel_flag();
         let input = read_path(input_path, "Path file sumber")?;
         let output = read_path(output_path, "Path file tujuan")?;
         let pwd = read_password(password, password_len)?;
@@ -150,6 +171,39 @@ pub extern "C" fn vault_encrypt_file(
                 cb(pct);
             }
         })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vault_encrypt_file_v2(
+    session: *const VaultSession,
+    input_path: *const c_char,
+    output_path: *const c_char,
+    password: *const u8,
+    password_len: usize,
+    progress_cb: Option<extern "C" fn(u8)>,
+    error_out: *mut *mut c_char,
+) -> i32 {
+    execute_ffi(error_out, || {
+        let session_ref = read_session(session)?;
+        let _op_guard = session_ref.try_acquire()?;
+        let cancel_flag = session_ref.cancel_flag();
+        let input = read_path(input_path, "Path file sumber")?;
+        let output = read_path(output_path, "Path file tujuan")?;
+        let pwd = read_password(password, password_len)?;
+
+        v2::encrypt_file_v2(
+            &input,
+            &output,
+            pwd.as_slice(),
+            kdf::KdfParams::default_v2(),
+            cancel_flag,
+            |pct| {
+                if let Some(cb) = progress_cb {
+                    cb(pct);
+                }
+            },
+        )
     })
 }
 
@@ -164,16 +218,37 @@ pub extern "C" fn vault_decrypt_file(
     error_out: *mut *mut c_char,
 ) -> i32 {
     execute_ffi(error_out, || {
-        let cancel_flag = read_session(session)?;
+        let session_ref = read_session(session)?;
+        let _op_guard = session_ref.try_acquire()?;
+        let cancel_flag = session_ref.cancel_flag();
         let input = read_path(input_path, "Path file brankas")?;
         let output = read_path(output_path, "Path file hasil")?;
         let pwd = read_password(password, password_len)?;
 
-        crypto::decrypt_file(&input, &output, pwd.as_slice(), cancel_flag, |pct| {
-            if let Some(cb) = progress_cb {
-                cb(pct);
+        io_utils::validate_paths(&input, &output)?;
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(VaultError::Cancelled);
+        }
+
+        match peek_vault_version(&input)? {
+            FORMAT_VERSION => {
+                crypto::decrypt_file(&input, &output, pwd.as_slice(), cancel_flag, |pct| {
+                    if let Some(cb) = progress_cb {
+                        cb(pct);
+                    }
+                })
             }
-        })
+            FORMAT_VERSION_V2 => {
+                let _meta =
+                    v2::decrypt_file_v2(&input, &output, pwd.as_slice(), cancel_flag, |pct| {
+                        if let Some(cb) = progress_cb {
+                            cb(pct);
+                        }
+                    })?;
+                Ok(())
+            }
+            other => Err(VaultError::UnsupportedVersion(other)),
+        }
     })
 }
 
@@ -187,15 +262,32 @@ pub extern "C" fn vault_verify_file(
     error_out: *mut *mut c_char,
 ) -> i32 {
     execute_ffi(error_out, || {
-        let cancel_flag = read_session(session)?;
+        let session_ref = read_session(session)?;
+        let _op_guard = session_ref.try_acquire()?;
+        let cancel_flag = session_ref.cancel_flag();
         let input = read_path(input_path, "Path file brankas")?;
         let pwd = read_password(password, password_len)?;
 
-        verify::verify_file(&input, pwd.as_slice(), cancel_flag, |pct| {
-            if let Some(cb) = progress_cb {
-                cb(pct);
+        io_utils::validate_input_file(&input)?;
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(VaultError::Cancelled);
+        }
+
+        match peek_vault_version(&input)? {
+            FORMAT_VERSION => verify::verify_file(&input, pwd.as_slice(), cancel_flag, |pct| {
+                if let Some(cb) = progress_cb {
+                    cb(pct);
+                }
+            }),
+            FORMAT_VERSION_V2 => {
+                v2::verify_file_v2(&input, pwd.as_slice(), cancel_flag, |pct| {
+                    if let Some(cb) = progress_cb {
+                        cb(pct);
+                    }
+                })
             }
-        })
+            other => Err(VaultError::UnsupportedVersion(other)),
+        }
     })
 }
 
@@ -228,7 +320,9 @@ pub extern "C" fn vault_rekey_file(
     error_out: *mut *mut c_char,
 ) -> i32 {
     execute_ffi(error_out, || {
-        let cancel_flag = read_session(session)?;
+        let session_ref = read_session(session)?;
+        let _op_guard = session_ref.try_acquire()?;
+        let cancel_flag = session_ref.cancel_flag();
         let input = read_path(input_path, "Path file brankas")?;
         let output = read_path(output_path, "Path file tujuan")?;
         let old_pwd = read_password(old_password, old_password_len)?;

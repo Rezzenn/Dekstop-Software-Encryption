@@ -69,11 +69,25 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn format_io_error(err: &std::io::Error) -> String {
+    #[cfg(windows)]
+    {
+        match err.raw_os_error() {
+            Some(32) => return "File sedang digunakan oleh aplikasi lain".to_string(),
+            Some(33) => return "Sebagian isi file sedang dikunci oleh proses lain".to_string(),
+            Some(19) => return "Media penyimpanan berada dalam mode baca-saja".to_string(),
+            Some(206) => return "Lokasi atau nama file melebihi batas panjang Windows".to_string(),
+            _ => {}
+        }
+    }
+    err.to_string()
+}
+
 impl fmt::Display for VaultError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             VaultError::InvalidInput(msg) => write!(f, "Input tidak valid: {msg}"),
-            VaultError::Io(err) => write!(f, "Kesalahan file: {err}"),
+            VaultError::Io(err) => write!(f, "Kesalahan file: {}", format_io_error(err)),
             VaultError::DiskFull {
                 required,
                 available,
